@@ -1,0 +1,85 @@
+name: Update Homebrew Tap
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag (e.g. v0.2.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update-homebrew-tap:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.prerelease == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate Casks/localstack.rb
+        id: cask
+        env:
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          DMG_URL="https://github.com/backrunner/localstack/releases/download/${TAG}/LocalStack-${VERSION}.dmg"
+          curl -fsSL "$DMG_URL" -o LocalStack.dmg
+          DMG_SHA="$(sha256sum LocalStack.dmg | awk '{print $1}')"
+          mkdir -p Casks
+          cat <<EOF > Casks/localstack.rb
+          cask "localstack" do
+            version "${VERSION}"
+            sha256 "${DMG_SHA}"
+
+            url "https://github.com/backrunner/localstack/releases/download/v#{version}/LocalStack-#{version}.dmg"
+            name "LocalStack"
+            desc "Focused control surface for local web development"
+            homepage "https://github.com/backrunner/localstack"
+
+            livecheck do
+              url :url
+              strategy :github_latest
+            end
+
+            auto_updates true
+            depends_on macos: :sequoia
+
+            app "LocalStack.app"
+          end
+          EOF
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-cask
+          path: Casks/localstack.rb
+
+      - name: Push Casks/localstack.rb to personal Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+          VERSION: ${{ steps.cask.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret (PAT with contents:write on ${TAP_REPO}) to auto-update Casks/localstack.rb."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Casks
+          cp Casks/localstack.rb tap-repo/Casks/localstack.rb
+          cd tap-repo
+          if git diff --quiet -- Casks/localstack.rb && [ -z "$(git ls-files --others --exclude-standard Casks/localstack.rb)" ]; then
+            echo "Homebrew cask in ${TAP_REPO} is already up to date."
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Casks/localstack.rb
+          git commit -m "chore(localstack): update cask to v${VERSION}"
+          git push origin HEAD
